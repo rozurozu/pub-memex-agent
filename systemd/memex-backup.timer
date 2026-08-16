@@ -1,0 +1,20 @@
+# ============================================================================
+# memex-backup.timer — 毎日 04:30 に memex-backup.service を発火する。
+#
+# 27:00(=03:00) の締めでコミット・push が終わったあとに退避する。
+# nerdhealth-agent のバックアップ(04:00)ともずらしてある（2011 Mac mini で同時に
+# tar を2本走らせない）。
+#
+# `make backup-timer` が ~/.config/systemd/user/ へ導入し enable --now する。
+# 未ログインでも動かすには一度だけ:  sudo loginctl enable-linger $USER
+# Persistent=true: 停止中に発火時刻を跨いだら、次回起動時に取りこぼしを実行する。
+# ============================================================================
+[Unit]
+Description=Nightly memex-agent data backup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

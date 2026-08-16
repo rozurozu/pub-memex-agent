@@ -1,0 +1,57 @@
+# ============================================================================
+# config.yaml (seed) — Hermes のモデル設定
+#
+# これは「種」。scripts/seed.sh で ./data/config.yaml にコピーされ、
+# コンテナ内では /opt/data/config.yaml として読まれる。
+# 既に ./data/config.yaml がある場合 seed.sh は上書きしない（Hermes 自身の編集を尊重）。
+#
+# ⚠️ このファイルは git 管理。API キーの「値」を直接書かないこと。
+#    キーは data/.env の OPENAI_API_KEY に置き、custom_providers の key_env で参照する。
+# ============================================================================
+
+# Sakana Fugu を OpenAI 互換の named custom provider として定義する。
+# provider: custom（無印）で api_key/key_env を省くと、Hermes は "no-key-required" を
+# Authorization に送るため 401 になる。必ず key_env でキーの在り処を明示する。
+custom_providers:
+  - name: sakana
+    base_url: https://api.sakana.ai/v1
+    key_env: OPENAI_API_KEY        # data/.env の OPENAI_API_KEY を読む
+    # api_mode: chat_completions   # 既定。Sakana は /chat/completions 対応なので省略可
+
+model:
+  default: fugu
+  provider: custom:sakana
+  # memex の日常仕事は「受け取って raw に追記」「23:00 に振り分け」「HOME.md 再生成」。
+  # どれも重くない。ただし 23:00 の振り分けは当日の raw をまるごと読むので、
+  # 投げた量が多い日はそれなりに食う。272k を超えると課金レートが上がるため 200k で止める。
+  # ※ context_length は env では設定不可。ここ config.yaml が唯一の置き場。
+  context_length: 200000
+
+# --- セッションの境界（ADR 0025）-------------------------------------------
+# ⚠️ Hermes の既定は mode: none。**セッションは日付では切れず、永久に伸び続ける。**
+# ADR 0004 が「セッションの境界は日付のみ」と書いていたのは事実誤認だった。
+#
+# 2時間にする理由は SOUL.md の対話モード「出口は自動。2時間動きがなければ、勝手に
+# まとめて保存する」。リセット直前にエージェントへ1ターン与えられるので、そこで保存が走る。
+# **この仕様には今まで実装手段が無かった**（cron の中から cron は作れない）。
+#
+# ※ 環境変数では設定できない。ここ config.yaml が置き場。
+#   platform ごとに変えるなら gateway.json の reset_by_platform だが、
+#   memex は Discord しか使わないので要らない。
+session_reset:
+  mode: both              # idle と daily の早いほうで切る
+  idle_minutes: 120       # 既定は 1440(24時間)。SOUL.md の2時間に合わせる
+  at_hour: 4              # 既定も 4。⚠️ 3 にしないこと（27:00 の締め cron と衝突する）
+
+# --- 将来 local LLM を別マシンに用意したとき -------------------------------
+# custom_providers にもう1つ足して切り替える。例:
+# custom_providers:
+#   - name: local
+#     base_url: http://<別マシンのLAN IP>:11434/v1   # Ollama の OpenAI 互換は /v1 必須
+# model:
+#   default: <local-model-name>
+#   provider: custom:local
+# fallback_providers:
+#   - provider: custom:sakana
+#     model: fugu
+# ※ local マシンは LAN(RFC1918) 上なので、firewall.sh でその 1 ホストだけ egress 例外許可する。

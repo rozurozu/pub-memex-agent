@@ -1,0 +1,103 @@
+# ============================================================================
+# memex — Hermes 外部記憶エージェント / Docker Compose
+#
+# 役割: 「Hermes 本体」ではなく「Hermes を運用する設定」を管理する。
+#
+# マウントは3つ。役割がそれぞれ違う。
+#   ./data        Hermes の状態（記憶/SQLite/セッション/鍵/cron）。git 管理しない。失うと痛い
+#   ./scripts/agent  Hermes に叩かせるスクリプト。read-only（ADR 0022）
+#   $VAULT_DIR    memex vault の作業コピー。GitHub が正本なので失っても clone し直せる
+#
+# ⚠️ VAULT_DIR は host.env から来る。compose は `--env-file host.env` 付きで起動すること
+#    （Makefile が付けている。手で叩くなら make 経由が安全）。
+# ============================================================================
+
+services:
+  # サービス名（compose 内の識別子。make logs 等で指定する名前）。
+  # イメージ名 nousresearch/hermes-agent は Nous Research 配布のものなので変えられない。
+  memex-agent:
+    # NOTE: 本番では :latest をやめて具体バージョンに固定する（例 :v2026.4.16）。
+    image: nousresearch/hermes-agent:latest
+    # nerdhealth-agent と同じホストで動かす可能性があるので名前を分ける。
+    container_name: memex
+    command: gateway run
+    restart: unless-stopped
+
+    # 秘密(APIキー・Discord・GitHub PAT)は env_file で渡さない。Hermes が /opt/data/.env
+    # (= ./data/.env) をネイティブに読む。源を1本に絞り、二重参照の混乱を避ける。
+    environment:
+      # コンテナ内のデータ基底を /opt/data に固定（これにより /opt/data/.env が読まれる）
+      HERMES_HOME: /opt/data
+      # 「書き込める可変領域」の宣言。ここ以外への write_file/patch/delete/move は拒否される。
+      # イメージの既定は /opt/data だけ。rw マウントが2つあるので vault を足す（ADR 0024）。
+      HERMES_WRITE_SAFE_ROOT: "${WRITE_SAFE_ROOT:-/opt/data:/opt/memex}"
+      # 1日の区切りが 27:00（ADR 0013）なので、TZ がずれると設計ごと壊れる。必ず JST。
+      TZ: Asia/Tokyo
+
+      # --- git の既定値（ADR 0021 / 0022）------------------------------------
+      # $HOME の場所に依存しないよう .gitconfig ではなく環境変数で渡す。
+      #   safe.directory : bind mount はホスト所有 uid のことがあり、
+      #                    そのままだと git が "dubious ownership" で全部拒否する
+      #   user.*         : コミット著者を Hermes 名義に固定。人間のコミットと区別できる
+      #   pull.rebase    : ADR 0012 の pull --rebase を既定にする
+      GIT_CONFIG_COUNT: "4"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /opt/memex
+      GIT_CONFIG_KEY_1: user.name
+      GIT_CONFIG_VALUE_1: memex-agent
+      GIT_CONFIG_KEY_2: user.email
+      GIT_CONFIG_VALUE_2: memex-agent@localhost
+      GIT_CONFIG_KEY_3: pull.rebase
+      GIT_CONFIG_VALUE_3: "true"
+
+    volumes:
+      # Hermes の永続領域。SOUL.md / config.yaml / cron / memories / SQLite が入る
+      - ./data:/opt/data
+      # Hermes に叩かせるスクリプト（ADR 0022）。書き換えさせないので :ro
+      - ./scripts/agent:/opt/bin:ro
+      # vault ルートの作業コピー（ADR 0027）。中身は memex リポジトリの clone で、
+      # thoughts/ と llmwiki/ が並ぶ。Hermes が書くのは thoughts/ と TAGS.md だけ（ADR 0028）
+      - ${VAULT_DIR:?host.env の VAULT_DIR が未設定（make init を先に実行する）}:/opt/memex
+
+    # --- 公開ポート: ダッシュボードは loopback のみ（LAN に晒さない） ---------
+    # 向きは volumes と同じ「左がホスト・右がコンテナ」。コンテナ内の listen は 8642 固定。
+    # ホスト側は host.env の DASHBOARD_PORT で変えられる（既定 8644。8642 は nerdhealth-agent が
+    # 使い、8643 も Mac mini 上で既に塞がっていたので避けた）。塞がったら host.env だけ直せばよい。
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8644}:8642"
+
+    # --- 安全境界（egress 優先ハードニング） ----------------------------------
+    # 自分でスキルを書いて実行するエージェントなので、コンテナ自体をサンドボックスにする。
+    security_opt:
+      - no-new-privileges:true
+    # s6-overlay の初期化(root→専用ユーザーへの権限降格)に必要な cap だけ残す。
+    # cap_drop: ALL だけにすると s6-applyuidgid が setgroups/chown できず code 111 で起動ループする。
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+      - KILL
+      - SETPCAP
+    # フォールバック: それでも 111 ループが続くなら、まず動かす優先で上の cap_drop/cap_add を
+    #   まるごとコメントアウトする（Docker 既定の cap に戻る）。
+    # TODO(prod): 起動する最小 cap をログで検証して確定する。
+
+    # --- リソース制限（2011 Mac mini を守る） ---------------------------------
+    # nerdhealth-agent(2g / 1.5cpu) と同居する前提で、こちらは控えめにする。
+    # memex の仕事は 1日4回のバッチと Discord の受け取りだけで、常時負荷は低い。
+    mem_limit: 1500m
+    cpus: "1.0"
+
+    # --- ネットワーク ---------------------------------------------------------
+    # 専用 bridge に隔離。RFC1918(LAN/ホスト) 宛の遮断は scripts/firewall.sh で
+    # ホスト側 iptables(DOCKER-USER) に入れる（compose だけでは塞げない）。
+    networks:
+      - memex-net
+
+networks:
+  memex-net:
+    driver: bridge
